@@ -4,183 +4,174 @@ import (
 	"bufio"
 	"fmt"
 	"os"
-	"strconv"
-	"strings"
 )
 
-type OpType int
-
 const (
-	Noop OpType = iota
-	Ins
-	Del
+	NOOP = 0
+	INS  = 1
+	DEL  = 2
 )
 
 type Op struct {
-	Type OpType
-	Pos  int
-	Ch   rune
-	ID   int
+	kind   int
+	pos    int
+	ch     rune
+	client int
 }
 
-func IT(a, b Op) Op {
-	if a.Type == Noop || b.Type == Noop {
+func transform(a, b Op) Op {
+	if a.kind == NOOP || b.kind == NOOP {
 		return a
 	}
-	switch {
-	case a.Type == Ins && b.Type == Ins:
-		if b.Pos < a.Pos || (b.Pos == a.Pos && b.ID < a.ID) {
-			a.Pos++
+
+	if a.kind == INS && b.kind == INS {
+		if b.pos < a.pos || (b.pos == a.pos && b.client < a.client) {
+			a.pos++
 		}
-	case a.Type == Ins && b.Type == Del:
-		if b.Pos < a.Pos {
-			a.Pos--
+	} else if a.kind == INS && b.kind == DEL {
+		if b.pos < a.pos {
+			a.pos--
 		}
-	case a.Type == Del && b.Type == Ins:
-		if b.Pos <= a.Pos {
-			a.Pos++
+	} else if a.kind == DEL && b.kind == INS {
+		if b.pos <= a.pos {
+			a.pos++
 		}
-	case a.Type == Del && b.Type == Del:
-		if b.Pos < a.Pos {
-			a.Pos--
-		} else if b.Pos == a.Pos {
-			return Op{Type: Noop, ID: a.ID}
+	} else if a.kind == DEL && b.kind == DEL {
+		if b.pos < a.pos {
+			a.pos--
+		} else if b.pos == a.pos {
+			return Op{kind: NOOP, client: a.client}
 		}
 	}
 	return a
 }
 
 func apply(doc []rune, op Op) []rune {
-	switch op.Type {
-	case Ins:
+	if op.kind == INS {
 		doc = append(doc, 0)
-		copy(doc[op.Pos+1:], doc[op.Pos:])
-		doc[op.Pos] = op.Ch
-	case Del:
-		doc = append(doc[:op.Pos], doc[op.Pos+1:]...)
+		copy(doc[op.pos+1:], doc[op.pos:])
+		doc[op.pos] = op.ch
+	} else if op.kind == DEL {
+		doc = append(doc[:op.pos], doc[op.pos+1:]...)
 	}
 	return doc
 }
 
-type MsgType int
-
 const (
-	MsgLocal MsgType = iota
-	MsgRemote
-	MsgSync
-	MsgRead
-	MsgSubmit
+	LOCAL  = 0
+	REMOTE = 1
+	SYNC   = 2
+	READ   = 3
+	SUBMIT = 4
 )
 
-type Message struct {
-	Type  MsgType
-	Op    Op
-	From  int
-	Reply chan string
+type Msg struct {
+	kind  int
+	op    Op
+	from  int
+	reply chan string
 }
 
-func request(ch chan Message, msg Message) string {
-	msg.Reply = make(chan string)
-	ch <- msg
-	return <-msg.Reply
+func send(ch chan Msg, m Msg) string {
+	m.reply = make(chan string)
+	ch <- m
+	return <-m.reply
 }
 
 type Client struct {
 	id     int
 	doc    []rune
 	buffer []Op
-	inbox  chan Message
-	server chan Message
+	inbox  chan Msg
+	server chan Msg
 }
 
-func (c *Client) receive(s Op) {
-	newBuffer := make([]Op, 0, len(c.buffer))
-	for _, l := range c.buffer {
-		newBuffer = append(newBuffer, IT(l, s))
-		s = IT(s, l)
+func (c *Client) receive(op Op) {
+	newBuf := []Op{}
+	for _, local := range c.buffer {
+		newBuf = append(newBuf, transform(local, op))
+		op = transform(op, local)
 	}
-	c.buffer = newBuffer
-	c.doc = apply(c.doc, s)
+	c.buffer = newBuf
+	c.doc = apply(c.doc, op)
 }
 
 func (c *Client) run() {
-	for msg := range c.inbox {
-		switch msg.Type {
-		case MsgLocal:
-			c.doc = apply(c.doc, msg.Op)
-			c.buffer = append(c.buffer, msg.Op)
-			msg.Reply <- ""
-		case MsgRemote:
-			c.receive(msg.Op)
-			msg.Reply <- ""
-		case MsgRead:
-			msg.Reply <- string(c.doc)
-		case MsgSync:
+	for m := range c.inbox {
+		switch m.kind {
+		case LOCAL:
+			c.doc = apply(c.doc, m.op)
+			c.buffer = append(c.buffer, m.op)
+		case REMOTE:
+			c.receive(m.op)
+		case READ:
+			m.reply <- string(c.doc)
+			continue
+		case SYNC:
 			for _, op := range c.buffer {
-				request(c.server, Message{Type: MsgSubmit, Op: op, From: c.id})
+				send(c.server, Msg{kind: SUBMIT, op: op, from: c.id})
 			}
 			c.buffer = nil
-			msg.Reply <- ""
 		}
+		m.reply <- ""
 	}
 }
 
-func runServer(inbox chan Message, clients []chan Message) {
-	var doc []rune
-	for msg := range inbox {
-		doc = apply(doc, msg.Op)
-		for i, ch := range clients {
-			if i != msg.From {
-				request(ch, Message{Type: MsgRemote, Op: msg.Op})
+func server(inbox chan Msg, clients []chan Msg) {
+	doc := []rune{}
+	for m := range inbox {
+		doc = apply(doc, m.op)
+		for i := 0; i < len(clients); i++ {
+			if i != m.from {
+				send(clients[i], Msg{kind: REMOTE, op: m.op})
 			}
 		}
-		msg.Reply <- ""
+		m.reply <- ""
 	}
 }
 
 func main() {
-	reader := bufio.NewReader(os.Stdin)
-	writer := bufio.NewWriter(os.Stdout)
-	defer writer.Flush()
+	in := bufio.NewReader(os.Stdin)
+	out := bufio.NewWriter(os.Stdout)
+	defer out.Flush()
 
 	var n, m int
-	fmt.Fscan(reader, &n, &m)
+	fmt.Fscan(in, &n, &m)
 
-	serverCh := make(chan Message)
-	clientChs := make([]chan Message, n)
+	serverCh := make(chan Msg)
+	clients := make([]chan Msg, n)
 	for i := 0; i < n; i++ {
-		clientChs[i] = make(chan Message)
-		c := &Client{id: i, inbox: clientChs[i], server: serverCh}
+		clients[i] = make(chan Msg)
+		c := &Client{id: i, inbox: clients[i], server: serverCh}
 		go c.run()
 	}
-	go runServer(serverCh, clientChs)
+	go server(serverCh, clients)
 
-	for done := 0; done < m; {
-		line, err := reader.ReadString('\n')
-		fields := strings.Fields(line)
-		if len(fields) > 0 {
-			done++
-			switch fields[0] {
-			case "INS":
-				id, _ := strconv.Atoi(fields[1])
-				pos, _ := strconv.Atoi(fields[2])
-				ch := []rune(fields[3])[0]
-				request(clientChs[id], Message{Type: MsgLocal, Op: Op{Type: Ins, Pos: pos, Ch: ch, ID: id}})
-			case "DEL":
-				id, _ := strconv.Atoi(fields[1])
-				pos, _ := strconv.Atoi(fields[2])
-				request(clientChs[id], Message{Type: MsgLocal, Op: Op{Type: Del, Pos: pos, ID: id}})
-			case "READ":
-				id, _ := strconv.Atoi(fields[1])
-				fmt.Fprintf(writer, "\"%s\"\n", request(clientChs[id], Message{Type: MsgRead}))
-			case "SYNC":
-				for id := 0; id < n; id++ {
-					request(clientChs[id], Message{Type: MsgSync})
-				}
-			}
-		}
-		if err != nil {
+	for k := 0; k < m; k++ {
+		var cmd string
+		if _, err := fmt.Fscan(in, &cmd); err != nil {
 			break
+		}
+
+		var id, pos int
+		switch cmd {
+		case "INS":
+			var s string
+			fmt.Fscan(in, &id, &pos, &s)
+			op := Op{kind: INS, pos: pos, ch: []rune(s)[0], client: id}
+			send(clients[id], Msg{kind: LOCAL, op: op})
+		case "DEL":
+			fmt.Fscan(in, &id, &pos)
+			op := Op{kind: DEL, pos: pos, client: id}
+			send(clients[id], Msg{kind: LOCAL, op: op})
+		case "READ":
+			fmt.Fscan(in, &id)
+			doc := send(clients[id], Msg{kind: READ})
+			fmt.Fprintf(out, "\"%s\"\n", doc)
+		case "SYNC":
+			for i := 0; i < n; i++ {
+				send(clients[i], Msg{kind: SYNC})
+			}
 		}
 	}
 }
